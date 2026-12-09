@@ -29,32 +29,43 @@ handle_error() {
 
 # Function to get the current public IP address
 get_public_ip() {
-    curl -s -X GET "$IFCONFIG_URL" || handle_error "Unable to retrieve public IP address."
+    local ip
+    ip=$(curl -fsS -4 -X GET "$IFCONFIG_URL" | tr -d '[:space:]') || handle_error "Unable to retrieve public IP address."
+    if [[ ! "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        handle_error "Retrieved invalid IPv4 address: '$ip'"
+    fi
+    echo "$ip"
 }
 
 # Function to get the zone ID
 get_zone_id() {
     local response
-    response=$(curl -s -X GET "$API_URL/zones?name=$zone_name" \
+    response=$(curl -fsS -G "$API_URL/zones" \
+        --data-urlencode "name=$zone_name" \
         -H "Authorization: Bearer $api_token" \
-        -H "$CONTENT_TYPE")
+        -H "$CONTENT_TYPE") || handle_error "Failed to query Cloudflare zones API."
 
-    if [[ $(echo "$response" | jq -r '.success') == "false" ]]; then
+    if [[ $(echo "$response" | jq -r '.success') != "true" ]]; then
         handle_error "Error retrieving zone ID: $(echo "$response" | jq -r '.errors')"
     fi
 
-    echo "$response" | jq -r '.result[0].id'
+    local id
+    id=$(echo "$response" | jq -r '.result[0].id // empty')
+    if [[ -z "$id" ]]; then
+        handle_error "Zone '$zone_name' not found."
+    fi
+    echo "$id"
 }
 
 # Function to fetch all A records
 get_a_records() {
     local zone_id="$1"
     local response
-    response=$(curl -s -X GET "$API_URL/zones/$zone_id/dns_records?type=A" \
+    response=$(curl -fsS -X GET "$API_URL/zones/$zone_id/dns_records?type=A" \
         -H "Authorization: Bearer $api_token" \
-        -H "$CONTENT_TYPE")
+        -H "$CONTENT_TYPE") || handle_error "Failed to query Cloudflare DNS records API."
 
-    if [[ $(echo "$response" | jq -r '.success') == "false" ]]; then
+    if [[ $(echo "$response" | jq -r '.success') != "true" ]]; then
         handle_error "Error fetching A records: $(echo "$response" | jq -r '.errors')"
     fi
 
@@ -71,11 +82,18 @@ update_dns_record() {
     local ttl="$6"
 
     echo "Updating $name from $current_ip to $ipv4..."
-    local update_response
-    update_response=$(curl -s -X PUT "$API_URL/zones/$zone_id/dns_records/$record_id" \
+    local payload update_response
+    payload=$(jq -n \
+        --arg name "$name" \
+        --arg content "$ipv4" \
+        --argjson ttl "$ttl" \
+        --argjson proxied "$proxied" \
+        '{type: "A", name: $name, content: $content, ttl: $ttl, proxied: $proxied}')
+
+    update_response=$(curl -fsS -X PUT "$API_URL/zones/$zone_id/dns_records/$record_id" \
         -H "Authorization: Bearer $api_token" \
         -H "$CONTENT_TYPE" \
-        --data "{\"type\":\"A\",\"name\":\"$name\",\"content\":\"$ipv4\",\"ttl\":$ttl,\"proxied\":$proxied}")
+        --data "$payload")
 
     if [[ $(echo "$update_response" | jq -r '.success') == "true" ]]; then
         echo "✓ Successfully updated $name ($current_ip -> $ipv4)"
@@ -98,7 +116,7 @@ install_jq() {
     elif command -v apk &> /dev/null; then
         echo "Installing jq using apk..."
         sudo apk add jq
-    elif command - v pacman &> /dev/null; then
+    elif command -v pacman &> /dev/null; then
         echo "Installing jq using pacman..."
         sudo pacman -Sy --noconfirm jq
     elif command -v brew &> /dev/null; then
@@ -131,7 +149,13 @@ zone_id=$(get_zone_id)
 
 records=$(get_a_records "$zone_id")
 
+if [[ -z "$records" ]]; then
+    echo "No A records found for zone '$zone_name'."
+    exit 0
+fi
+
 while IFS= read -r record; do
+    [[ -z "$record" ]] && continue
     name=$(echo "$record" | jq -r '.name')
     record_id=$(echo "$record" | jq -r '.id')
     current_ip=$(echo "$record" | jq -r '.content')

@@ -21,19 +21,27 @@ backup() {
     # Prompt for maximum size of each archive part
     MAX_SIZE=$(prompt_for_input "Enter maximum size of each archive part" "3G")
 
-    # Check if all directories exist
+    # Check if all directories exist and keep only valid ones
+    VALID_DIRECTORIES=()
     for dir in "${DIRECTORIES[@]}"; do
         if [[ ! -d "$dir" ]]; then
             echo "Warning: Directory $dir does not exist. Skipping."
+        else
+            VALID_DIRECTORIES+=("$dir")
         fi
     done
+
+    if [[ ${#VALID_DIRECTORIES[@]} -eq 0 ]]; then
+        echo "Error: No valid directories to back up."
+        exit 1
+    fi
 
     # Create the backup using 7z and split into parts
     TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
     BACKUP_FILE="$BACKUP_DIR/backup_$TIMESTAMP.7z"
-    if 7z a -v"$MAX_SIZE" "$BACKUP_FILE" "${DIRECTORIES[@]}"; then
+    if 7z a -v"$MAX_SIZE" "$BACKUP_FILE" "${VALID_DIRECTORIES[@]}"; then
         echo "Backup completed successfully. Created files:"
-        ls -lh "$BACKUP_DIR/backup_$TIMESTAMP.*"
+        ls -lh "$BACKUP_DIR/backup_$TIMESTAMP".*
     else
         echo "Error occurred during backup."
         exit 1
@@ -53,8 +61,12 @@ restore() {
     echo "Starting restore from $backup_prefix..."
 
     # Check if the backup files exist
-    if ls "$backup_prefix.*" 1> /dev/null 2>&1; then
-        if 7z x "$backup_prefix.*" -o/; then
+    shopt -s nullglob
+    local backup_files=("$backup_prefix".*)
+    shopt -u nullglob
+
+    if [[ ${#backup_files[@]} -gt 0 ]]; then
+        if 7z x "${backup_files[0]}" -o/; then
             echo "Restore completed successfully."
         else
             echo "Error occurred during restore."
@@ -72,7 +84,7 @@ case "$1" in
         backup
         ;;
     restore)
-        BACKUP_PREFIX=$(prompt_for_input "Enter the backup file prefix" "")
+        BACKUP_PREFIX="${2:-$(prompt_for_input "Enter the backup file prefix" "")}"
         restore "$BACKUP_PREFIX"
         ;;
     *)

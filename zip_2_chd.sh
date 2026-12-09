@@ -30,8 +30,7 @@ process_files() {
 # Define a function to process disc images (CUE and ISO files)
 process_disc_image() {
     local file="$1"
-    parallel chdman createcd -i {} -o "{.}.chd" ::: "$file"
-    mv ./*.chd ../
+    parallel chdman createcd -i {} -o "{.}.chd" ::: "$file" && mv ./*.chd ../
 }
 
 # Define a function to process BIN files
@@ -57,23 +56,27 @@ process_zip_file() {
         pushd "$extract_dir" || exit
 
         # Process files in the extracted directory
-        process_files
+        if process_files; then
+            # Go back to the original directory
+            popd || exit 1
 
-        # Go back to the original directory
-        popd || exit
-
-        # Delete the original zip file
-        rm "$zip_file"
-
-        # Delete the extracted directory
-        rm -r "$extract_dir"
+            # Delete the original zip file and extracted directory only on success
+            rm -- "$zip_file"
+            rm -r -- "$extract_dir"
+        else
+            echo "Error: Failed to process files from $zip_file; keeping original archive." >&2
+            popd || exit 1
+            rm -r -- "$extract_dir"
+            return 1
+        fi
     else
         echo "Error: Failed to extract zip file: $zip_file" >&2
-        exit 1
+        return 1
     fi
 }
 
 # Iterate over zip files
+shopt -s nullglob
 for zip_file in "$zip_dir"/*.zip; do
     process_zip_file "$zip_file"
 done

@@ -19,24 +19,50 @@ from __future__ import print_function, unicode_literals
 import csv
 import datetime
 import errno
+import gzip
+import json
 import math
 import os
 import platform
 import re
 import signal
 import socket
+import ssl
 import sys
 import threading
+import time
 import timeit
+import xml.etree.ElementTree as ET
 import xml.parsers.expat
-import gzip
-import json
-import ssl
+from argparse import ArgumentParser as ArgParser, SUPPRESS as ARG_SUPPRESS
+from hashlib import md5
+from http.client import BadStatusLine, HTTPConnection, HTTPSConnection
+from io import BytesIO, StringIO
+from queue import Queue
+from urllib.parse import parse_qs, urlparse
+from urllib.request import (
+    AbstractHTTPHandler,
+    HTTPDefaultErrorHandler,
+    HTTPError,
+    HTTPErrorProcessor,
+    HTTPRedirectHandler,
+    OpenerDirector,
+    ProxyHandler,
+    Request,
+    URLError,
+    urlopen,
+)
+from xml.dom import minidom as DOM
+from xml.parsers.expat import ExpatError
 
 # Constants
 __version__ = '2.1.4b1'
 DEBUG = False
 _GLOBAL_DEFAULT_TIMEOUT = object()
+PARSER_TYPE_INT = int
+PARSER_TYPE_STR = str
+PARSER_TYPE_FLOAT = float
+HTTP_ERRORS = (HTTPError, URLError, socket.error, ssl.SSLError, BadStatusLine)
 
 # Exception classes
 class SpeedtestException(Exception):
@@ -48,13 +74,96 @@ class SpeedtestCLIError(SpeedtestException):
 class SpeedtestHTTPError(SpeedtestException):
     """Base HTTP exception for this module"""
 
+class SpeedtestConfigError(SpeedtestException):
+    """Configuration XML is invalid"""
+
+class SpeedtestServersError(SpeedtestException):
+    """Servers XML is invalid"""
+
 class ConfigRetrievalError(SpeedtestHTTPError):
     """Could not retrieve config.php"""
 
 class ServersRetrievalError(SpeedtestHTTPError):
     """Could not retrieve speedtest-servers.php"""
 
+class InvalidServerIDType(SpeedtestException):
+    """Server ID used for filtering was not an integer"""
+
+class NoMatchedServers(SpeedtestException):
+    """No servers matched when filtering"""
+
+class SpeedtestMiniConnectFailure(SpeedtestException):
+    """Could not connect to the provided speedtest mini server"""
+
+class InvalidSpeedtestMiniServer(SpeedtestException):
+    """Server provided as a speedtest mini server does not actually appear
+    to be a speedtest mini server
+    """
+
+class ShareResultsConnectFailure(SpeedtestException):
+    """Could not connect to speedtest.net API to POST results"""
+
+class ShareResultsSubmitFailure(SpeedtestException):
+    """Unable to successfully POST results to speedtest.net API after
+    connection
+    """
+
+class SpeedtestUploadTimeout(SpeedtestException):
+    """testlength configuration reached during upload"""
+
+class SpeedtestBestServerFailure(SpeedtestException):
+    """Unable to determine best server"""
+
+class SpeedtestMissingBestServer(SpeedtestException):
+    """get_best_server not called or not able to determine best server"""
+
+
 # Utility functions
+def do_nothing(*args, **kwargs):
+    pass
+
+
+def thread_is_alive(thread):
+    return thread.is_alive()
+
+
+def etree_iter(root, tag):
+    return root.iter(tag)
+
+
+def get_attributes_by_tag_name(dom, tag_name):
+    elem = dom.getElementsByTagName(tag_name)[0]
+    return dict(list(elem.attributes.items()))
+
+
+def distance(origin, destination):
+    """Determine distance between 2 sets of [lat, lon] in km"""
+    lat1, lon1 = origin
+    lat2, lon2 = destination
+    radius = 6371  # km
+
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (math.sin(dlat / 2) * math.sin(dlat / 2) +
+         math.cos(math.radians(lat1)) *
+         math.cos(math.radians(lat2)) * math.sin(dlon / 2) *
+         math.sin(dlon / 2))
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    return radius * c
+
+
+def build_user_agent():
+    """Build a Mozilla/5.0 compatible User-Agent string"""
+    ua_tuple = (
+        'Mozilla/5.0',
+        '(%s; U; %s; en-us)' % (platform.platform(), platform.architecture()[0]),
+        'Python/%s' % platform.python_version(),
+        '(KHTML, like Gecko)',
+        'speedtest-cli/%s' % __version__,
+    )
+    return ' '.join(ua_tuple)
+
+
 def printer(string, quiet=False, debug=False, error=False, **kwargs):
     """Helper function to print a string with various features"""
     if debug and not DEBUG:
@@ -71,20 +180,42 @@ def printer(string, quiet=False, debug=False, error=False, **kwargs):
     if not quiet:
         print(out, **kwargs)
 
+
+def print_dots(shutdown_event):
+    """Built-in callback function used by Thread classes for printing status"""
+    def inner(current, total, start=False, end=False):
+        if shutdown_event.is_set():
+            return
+        sys.stdout.write('.')
+        if current + 1 == total and end is True:
+            sys.stdout.write('\n')
+        sys.stdout.flush()
+    return inner
+
+
 def get_exception():
     """Helper function to get the current exception in a try/except block"""
     return sys.exc_info()[1]
 
+
 def build_request(url, data=None, headers=None, bump='0', secure=False):
-    """Build a request object with a User-Agent header"""
-    if not headers:
-        headers = {}
-
+    """Build a urllib Request object with a User-Agent header"""
+    req_headers = dict(headers) if headers else {}
     scheme = 'https' if secure else 'http'
-    final_url = f'{scheme}://{url}?x={int(timeit.default_timer() * 1000)}.{bump}'
-    headers.update({'Cache-Control': 'no-cache'})
+    if url.startswith(':'):
+        schemed_url = f'{scheme}{url}'
+    elif '://' not in url:
+        schemed_url = f'{scheme}://{url}'
+    else:
+        schemed_url = url
 
-    return (final_url, data, headers)
+    delim = '&' if '?' in schemed_url else '?'
+    final_url = f'{schemed_url}{delim}x={int(time.time() * 1000)}.{bump}'
+    req_headers.setdefault('User-Agent', build_user_agent())
+    req_headers['Cache-Control'] = 'no-cache'
+
+    return Request(final_url, data=data, headers=req_headers)
+
 
 def catch_request(request, opener=None):
     """Helper function to catch common exceptions encountered when establishing a connection"""
@@ -97,6 +228,303 @@ def catch_request(request, opener=None):
     except Exception as e:
         return None, e
 
+
+def get_response_stream(response):
+    """Return a readable stream for a urllib response, handling gzip encoding"""
+    try:
+        getheader = response.headers.get
+    except AttributeError:
+        getheader = response.getheader
+
+    if getheader('content-encoding') == 'gzip':
+        return gzip.GzipFile(fileobj=BytesIO(response.read()))
+    return response
+
+
+class SpeedtestHTTPConnection(HTTPConnection):
+    """Custom HTTPConnection to support source_address and timeout"""
+    def __init__(self, *args, **kwargs):
+        source_address = kwargs.pop('source_address', None)
+        timeout = kwargs.pop('timeout', 10)
+        super().__init__(*args, timeout=timeout, source_address=source_address, **kwargs)
+
+
+class SpeedtestHTTPSConnection(HTTPSConnection):
+    """Custom HTTPSConnection to support source_address and timeout"""
+    def __init__(self, *args, **kwargs):
+        source_address = kwargs.pop('source_address', None)
+        timeout = kwargs.pop('timeout', 10)
+        super().__init__(*args, timeout=timeout, source_address=source_address, **kwargs)
+
+
+def _build_connection(connection, source_address, timeout, context=None):
+    def inner(host, **kwargs):
+        kwargs.setdefault('source_address', source_address)
+        kwargs.setdefault('timeout', timeout)
+        if context is not None:
+            kwargs.setdefault('context', context)
+        return connection(host, **kwargs)
+    return inner
+
+
+class SpeedtestHTTPHandler(AbstractHTTPHandler):
+    def __init__(self, debuglevel=0, source_address=None, timeout=10):
+        super().__init__(debuglevel)
+        self.source_address = source_address
+        self.timeout = timeout
+
+    def http_open(self, req):
+        return self.do_open(
+            _build_connection(SpeedtestHTTPConnection, self.source_address, self.timeout),
+            req,
+        )
+
+    http_request = AbstractHTTPHandler.do_request_
+
+
+class SpeedtestHTTPSHandler(AbstractHTTPHandler):
+    def __init__(self, debuglevel=0, context=None, source_address=None, timeout=10):
+        super().__init__(debuglevel)
+        self._context = context
+        self.source_address = source_address
+        self.timeout = timeout
+
+    def https_open(self, req):
+        return self.do_open(
+            _build_connection(SpeedtestHTTPSConnection, self.source_address, self.timeout, self._context),
+            req,
+        )
+
+    https_request = AbstractHTTPHandler.do_request_
+
+
+def build_opener(source_address=None, timeout=10):
+    source_address_tuple = (source_address, 0) if source_address else None
+    handlers = [
+        ProxyHandler(),
+        SpeedtestHTTPHandler(source_address=source_address_tuple, timeout=timeout),
+        SpeedtestHTTPSHandler(source_address=source_address_tuple, timeout=timeout),
+        HTTPDefaultErrorHandler(),
+        HTTPRedirectHandler(),
+        HTTPErrorProcessor(),
+    ]
+    opener = OpenerDirector()
+    opener.addheaders = [('User-Agent', build_user_agent())]
+    for handler in handlers:
+        opener.add_handler(handler)
+    return opener
+
+
+class HTTPDownloader(threading.Thread):
+    """Thread class for retrieving a URL"""
+    def __init__(self, i, request, start, timeout, opener=None, shutdown_event=None):
+        super().__init__()
+        self.request = request
+        self.result = [0]
+        self.starttime = start
+        self.timeout = timeout
+        self.i = i
+        self._opener = opener.open if opener else urlopen
+        self._shutdown_event = shutdown_event or threading.Event()
+
+    def run(self):
+        try:
+            if (timeit.default_timer() - self.starttime) <= self.timeout:
+                f = self._opener(self.request)
+                while (not self._shutdown_event.is_set() and
+                       (timeit.default_timer() - self.starttime) <= self.timeout):
+                    chunk = f.read(10240)
+                    self.result.append(len(chunk))
+                    if self.result[-1] == 0:
+                        break
+                f.close()
+        except (IOError, *HTTP_ERRORS):
+            pass
+
+
+class HTTPUploaderData:
+    """File-like object to improve cutting off the upload once the timeout has been reached"""
+    def __init__(self, length, start, timeout, shutdown_event=None):
+        self.length = length
+        self.start = start
+        self.timeout = timeout
+        self._shutdown_event = shutdown_event or threading.Event()
+        self._data = None
+        self.total = [0]
+
+    def pre_allocate(self):
+        chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+        multiplier = int(round(int(self.length) / 36.0))
+        self._data = BytesIO(
+            ('content1=%s' % (chars * multiplier)[0:int(self.length) - 9]).encode()
+        )
+
+    @property
+    def data(self):
+        if self._data is None:
+            self.pre_allocate()
+        return self._data
+
+    def read(self, n=10240):
+        if ((timeit.default_timer() - self.start) <= self.timeout and
+                not self._shutdown_event.is_set()):
+            chunk = self.data.read(n)
+            self.total.append(len(chunk))
+            return chunk
+        raise SpeedtestUploadTimeout()
+
+    def __len__(self):
+        return self.length
+
+
+class HTTPUploader(threading.Thread):
+    """Thread class for putting a URL"""
+    def __init__(self, i, request, start, size, timeout, opener=None, shutdown_event=None):
+        super().__init__()
+        self.request = request
+        self.request.data.start = self.starttime = start
+        self.size = size
+        self.result = 0
+        self.timeout = timeout
+        self.i = i
+        self._opener = opener.open if opener else urlopen
+        self._shutdown_event = shutdown_event or threading.Event()
+
+    def run(self):
+        request = self.request
+        try:
+            if ((timeit.default_timer() - self.starttime) <= self.timeout and
+                    not self._shutdown_event.is_set()):
+                try:
+                    f = self._opener(request)
+                except TypeError:
+                    request = build_request(
+                        self.request.get_full_url(), data=request.data.read(self.size)
+                    )
+                    f = self._opener(request)
+                f.read(11)
+                f.close()
+                self.result = sum(self.request.data.total)
+            else:
+                self.result = 0
+        except (IOError, SpeedtestUploadTimeout, *HTTP_ERRORS):
+            self.result = sum(self.request.data.total)
+
+
+class SpeedtestResults:
+    """Class for holding the results of a speedtest"""
+    def __init__(self, download=0, upload=0, ping=0, server=None, client=None,
+                 opener=None, secure=False):
+        self.download = download
+        self.upload = upload
+        self.ping = ping
+        self.server = server or {}
+        self.client = client or {}
+        self._share = None
+        self.timestamp = '%sZ' % datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self.bytes_received = 0
+        self.bytes_sent = 0
+        self._opener = opener or build_opener()
+        self._secure = secure
+
+    def __repr__(self):
+        return repr(self.dict())
+
+    def share(self):
+        """POST data to the speedtest.net API to obtain a share results link"""
+        if self._share:
+            return self._share
+
+        download = int(round(self.download / 1000.0, 0))
+        ping = int(round(self.ping, 0))
+        upload = int(round(self.upload / 1000.0, 0))
+
+        api_data = [
+            'recommendedserverid=%s' % self.server['id'],
+            'ping=%s' % ping,
+            'screenresolution=',
+            'promo=',
+            'download=%s' % download,
+            'screendpi=',
+            'upload=%s' % upload,
+            'testmethod=http',
+            'hash=%s' % md5(('%s-%s-%s-%s' % (ping, upload, download, '297aae72')).encode()).hexdigest(),
+            'touchscreen=none',
+            'startmode=pingselect',
+            'accuracy=1',
+            'bytesreceived=%s' % self.bytes_received,
+            'bytessent=%s' % self.bytes_sent,
+            'serverid=%s' % self.server['id'],
+        ]
+
+        headers = {'Referer': 'http://c.speedtest.net/flash/speedtest.swf'}
+        request = build_request(
+            '://www.speedtest.net/api/api.php',
+            data='&'.join(api_data).encode(),
+            headers=headers,
+            secure=self._secure,
+        )
+        f, e = catch_request(request, opener=self._opener)
+        if e:
+            raise ShareResultsConnectFailure(e)
+
+        response = f.read()
+        code = f.code
+        f.close()
+
+        if int(code) != 200:
+            raise ShareResultsSubmitFailure('Could not submit results to speedtest.net')
+
+        qsargs = parse_qs(response.decode())
+        resultid = qsargs.get('resultid')
+        if not resultid or len(resultid) != 1:
+            raise ShareResultsSubmitFailure('Could not submit results to speedtest.net')
+
+        self._share = 'http://www.speedtest.net/result/%s.png' % resultid[0]
+        return self._share
+
+    def dict(self):
+        """Return dictionary of result data"""
+        return {
+            'download': self.download,
+            'upload': self.upload,
+            'ping': self.ping,
+            'server': self.server,
+            'timestamp': self.timestamp,
+            'bytes_sent': self.bytes_sent,
+            'bytes_received': self.bytes_received,
+            'share': self._share,
+            'client': self.client,
+        }
+
+    @staticmethod
+    def csv_header(delimiter=','):
+        """Return CSV Headers"""
+        row = ['Server ID', 'Sponsor', 'Server Name', 'Timestamp', 'Distance',
+               'Ping', 'Download', 'Upload', 'Share', 'IP Address']
+        out = StringIO()
+        writer = csv.writer(out, delimiter=delimiter, lineterminator='')
+        writer.writerow(row)
+        return out.getvalue()
+
+    def csv(self, delimiter=','):
+        """Return data in CSV format"""
+        data = self.dict()
+        out = StringIO()
+        writer = csv.writer(out, delimiter=delimiter, lineterminator='')
+        row = [data['server']['id'], data['server']['sponsor'],
+               data['server']['name'], data['timestamp'],
+               data['server']['d'], data['ping'], data['download'],
+               data['upload'], self._share or '', self.client['ip']]
+        writer.writerow(row)
+        return out.getvalue()
+
+    def json(self, pretty=False):
+        """Return data in JSON format"""
+        kwargs = {'indent': 4, 'sort_keys': True} if pretty else {}
+        return json.dumps(self.dict(), **kwargs)
+
+
 # Speedtest class
 class Speedtest:
     """Class for performing standard speedtest.net testing operations"""
@@ -105,17 +533,32 @@ class Speedtest:
         self.config = {}
         self._source_address = source_address
         self._timeout = timeout
+        self._opener = build_opener(source_address, timeout)
         self._secure = secure
         self._shutdown_event = shutdown_event or threading.Event()
         self.get_config()
         if config is not None:
             self.config.update(config)
+        self.servers = {}
+        self.closest = []
+        self._best = {}
+        self.results = SpeedtestResults(
+            client=self.config.get('client'),
+            opener=self._opener,
+            secure=self._secure,
+        )
+
+    @property
+    def best(self):
+        if not self._best:
+            self.get_best_server()
+        return self._best
 
     def get_config(self):
         """Download the speedtest.net configuration and return only the data we are interested in"""
         headers = {'Accept-Encoding': 'gzip'} if gzip else {}
         request = build_request('www.speedtest.net/speedtest-config.php', headers=headers, secure=self._secure)
-        uh, e = catch_request(request)
+        uh, e = catch_request(request, opener=self._opener)
         if e:
             raise ConfigRetrievalError(e)
         configxml_list = []
@@ -793,27 +1236,6 @@ def validate_optional_args(args):
         if getattr(args, arg, False) and info[1] is None:
             raise SystemExit('%s is not installed. --%s is '
                              'unavailable' % (info[0], arg))
-
-
-def printer(string, quiet=False, debug=False, error=False, **kwargs):
-    """Helper function print a string with various features"""
-
-    if debug and not DEBUG:
-        return
-
-    if debug:
-        if sys.stdout.isatty():
-            out = '\033[1;30mDEBUG: %s\033[0m' % string
-        else:
-            out = 'DEBUG: %s' % string
-    else:
-        out = string
-
-    if error:
-        kwargs['file'] = sys.stderr
-
-    if not quiet:
-        print_(out, **kwargs)
 
 
 def shell():

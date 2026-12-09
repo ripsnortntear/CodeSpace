@@ -53,15 +53,5 @@ if [ -f ~/.bash_aliases ]; then
     . ~/.bash_aliases
 fi
 
-# Source the bash completion if available
-if [ -f /etc/bash_completion ]; then
-    . /etc/bash_completion
-fi
-
 # Set the PATH
 export PATH="$HOME/bin:$PATH"
-
-# Load the .bashrc file
-if [ -f ~/.bashrc ]; then
-    . ~/.bashrc
-fi
